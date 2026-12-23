@@ -20,9 +20,20 @@ button.main{background:var(--red);border-color:var(--red)}button.on{border-color
 ul{margin:0;padding:0;list-style:none}li{padding:6px 0;border-bottom:1px solid var(--line)}li.dead{color:var(--mut);text-decoration:line-through}
 #log{height:180px;overflow-y:auto;background:var(--panel);border-radius:8px;padding:10px;overflow-wrap:anywhere}
 form{display:flex;gap:8px}form input{flex:1}
+#mute{position:fixed;top:8px;right:8px;z-index:30;padding:6px 10px}
+#cage{position:fixed;inset:0;z-index:20;background:rgba(8,9,14,.94);display:flex;align-items:center;justify-content:center;padding:16px;text-align:center}
+.cell{position:relative;width:min(340px,100%);height:380px;border:8px solid #6b7280;border-radius:12px;overflow:hidden;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:16px;overflow-wrap:anywhere}
+.cell b{font-size:34px}.cell span{color:var(--gold);font-size:22px}
+.bars{position:absolute;inset:0;display:flex;justify-content:space-evenly;transform:translateY(-102%);animation:drop .9s .7s cubic-bezier(.5,0,.8,.4) forwards}
+.bars i{width:10px;background:linear-gradient(90deg,#4b5563,#d1d5db,#4b5563)}
+.cell .info{position:relative;display:flex;flex-direction:column;gap:12px;background:rgba(18,21,31,.85);padding:12px 16px;border-radius:10px;z-index:1;max-width:100%}
+@keyframes drop{to{transform:none}}
+@media (prefers-reduced-motion:reduce){.bars{animation:none;transform:none}}
 </style>
 </head>
 <body>
+<button id="mute" aria-label="Звук"></button>
+<div id="cage" hidden></div>
 <main>
   <div id="view"></div>
   <p id="error" class="gold" role="alert"></p>
@@ -42,6 +53,83 @@ const store = {
 let room = store.get("room"), token = store.get("token"), nick = store.get("nick");
 const invite = new URLSearchParams(location.search).get("room") || "";
 let state = null, list = [], showRole = false, shown = "", code = invite, open = false;
+
+// ---------- звуки (создаются в браузере, файлы не нужны) ----------
+let audio = null, out = null, muted = false;
+try { muted = localStorage.getItem("muted") === "1"; } catch {}
+function unlock() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return;
+  if (!audio) {
+    audio = new Ctx();
+    out = audio.createGain();
+    out.gain.value = 0.6; // общая громкость
+    out.connect(audio.destination);
+  }
+  if (audio.state === "suspended") audio.resume();
+}
+function envelope(at, dur, vol) {
+  const g = audio.createGain(), t = audio.currentTime + at;
+  g.gain.setValueAtTime(0.001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.015);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  g.connect(out);
+  return g;
+}
+function tone(at, dur, from, to, type = "sine", vol = 0.3) {
+  const o = audio.createOscillator(), t = audio.currentTime + at;
+  o.type = type;
+  o.frequency.setValueAtTime(from, t);
+  o.frequency.exponentialRampToValueAtTime(to, t + dur);
+  o.connect(envelope(at, dur, vol));
+  o.start(t); o.stop(t + dur);
+}
+function noise(at, dur, cutoff, vol) {
+  const buf = audio.createBuffer(1, Math.ceil(audio.sampleRate * dur), audio.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const src = audio.createBufferSource(), f = audio.createBiquadFilter();
+  src.buffer = buf; f.frequency.value = cutoff;
+  src.connect(f); f.connect(envelope(at, dur, vol));
+  src.start(audio.currentTime + at);
+}
+const SOUNDS = {
+  heal: () => [523, 659, 784, 1047].forEach((f, i) => tone(i * 0.13, 0.5, f, f, "sine", 0.25)),
+  kill: () => { noise(0, 0.35, 1800, 0.5); tone(0, 0.4, 160, 40, "sine", 0.6); },
+  check: () => [0, 1, 2, 3, 4, 5].forEach((i) => tone(i * 0.25, 0.26, i % 2 ? 950 : 700, i % 2 ? 950 : 700, "triangle", 0.25)),
+  block: () => [0, 0.28].forEach((at) => { tone(at, 0.14, 500, 1900, "sine", 0.3); noise(at + 0.12, 0.05, 3000, 0.25); }),
+  jail: () => { noise(0, 0.15, 4000, 0.35); [180, 273, 419, 587].forEach((f) => tone(0, 1.1, f, f * 0.98, "square", 0.07)); },
+};
+function play(name) {
+  if (muted || !audio || !SOUNDS[name]) return;
+  SOUNDS[name]();
+}
+function muteLabel() { $("mute").textContent = muted ? "🔇" : "🔊"; }
+$("mute").addEventListener("click", () => {
+  muted = !muted;
+  try { localStorage.setItem("muted", muted ? "1" : "0"); } catch {}
+  unlock(); muteLabel();
+});
+muteLabel();
+document.addEventListener("pointerdown", unlock);
+
+// ---------- клетка и утренний выстрел ----------
+let seen = null, cageTimer = 0; // номер последнего показанного события
+function events(s) {
+  const latest = Math.max(s.jailed?.n || 0, s.morning?.n || 0);
+  if (seen === null || latest < seen) { seen = latest; return; }
+  if (s.morning && s.morning.n > seen && s.morning.dead) play("kill");
+  if (s.jailed && s.jailed.n > seen) {
+    $("cage").innerHTML = `<div class="cell"><div class="bars">${"<i></i>".repeat(7)}</div>
+      <div class="info"><p>Город посадил</p><b>${esc(s.jailed.nick)}</b>${s.jailed.role ? `<span>${esc(s.jailed.role)}</span>` : ""}</div></div>`;
+    $("cage").hidden = false;
+    setTimeout(() => play("jail"), 1500);
+    clearTimeout(cageTimer);
+    cageTimer = setTimeout(() => ($("cage").hidden = true), 5500);
+  }
+  seen = latest;
+}
+$("cage").addEventListener("click", () => ($("cage").hidden = true));
 
 async function api(op, data = {}) {
   const res = await fetch("/api", { method: "POST", body: JSON.stringify({ op, room, token, ...data }) });
@@ -148,6 +236,8 @@ function game(s) {
 
 let copied = false;
 function render() {
+  if (!token || !state) { seen = null; $("cage").hidden = true; }
+  else events(state);
   const html = !token || !state ? menu() : state.phase === "lobby" ? lobby(state) : game(state);
   // перерисовываем только при изменениях, чтобы не сбивать ввод и нажатия
   if (html !== shown) {
@@ -185,6 +275,8 @@ $("view").addEventListener("click", (e) => {
   else if (a === "skip") run("skip", { phase: s.phase, day: s.day });
   else if (a === "act") {
     const [kind, target] = v.split(":");
+    unlock();
+    if (s.phase === "night") play(kind);
     run("act", { kind, target: Number(target), phase: s.phase, day: s.day });
   } else if (a === "copy") {
     navigator.clipboard?.writeText($("link").textContent).then(() => (b.textContent = "Скопировано"), () => {});

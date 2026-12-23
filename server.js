@@ -60,11 +60,15 @@ function start(r) {
   if (r.players.length < MIN) throw new Fail(`Нужно минимум ${MIN} игрока.`);
   shuffle(r.players); // порядок в списке ничего не говорит о ролях
   const d = deck(r.players.length, r.withRoles);
-  r.players.forEach((p, i) => Object.assign(p, { role: d[i], alive: true, last: 0, notes: [], known: [] }));
+  r.players.forEach((p, i) => Object.assign(p, { role: d[i], alive: true, last: 0, notes: [], known: [], sus: {}, order: 0, target: 0 }));
   r.day = 0;
   r.chat = [];
+  r.queue = [];
+  r.jailed = null;
+  r.morning = null;
   r.news = "Роли розданы. Город засыпает.";
   begin(r, "night");
+  planNight(r);
 }
 
 function needs(r, p) {
@@ -139,8 +143,10 @@ function endNight(r) {
   r.news = dead.length
     ? `Утро ${r.day}. Погибли: ${dead.map((p) => describe(r, p)).join(", ")}.`
     : `Утро ${r.day}. Этой ночью никто не погиб.`;
+  r.morning = { n: ++r.seqEvent, dead: dead.length > 0 };
   begin(r, "day");
   checkWin(r);
+  if (r.phase === "day") planDay(r);
 }
 
 function endVote(r) {
@@ -153,11 +159,16 @@ function endVote(r) {
   const best = Math.max(0, ...count.values());
   const top = [...count.keys()].filter((t) => count.get(t) === best);
   const out = top.length === 1 && best > skip ? byId(r, top[0]) : null;
-  if (out) out.alive = false;
+  if (out) {
+    out.alive = false;
+    r.jailed = { n: ++r.seqEvent, nick: out.nick, role: r.reveal ? ROLES[out.role][0] : "" };
+  }
+  learn(r, out);
   r.news = out ? `Город посадил: ${describe(r, out)}.` : "Город никого не посадил.";
   if (lines.length) r.news += "\nГолоса: " + lines.join(", ");
   begin(r, "night");
   checkWin(r);
+  if (r.phase === "night") planNight(r);
 }
 
 function checkWin(r) {
@@ -194,6 +205,7 @@ function view(r, me, now = Date.now()) {
     choices.push({ kind: "vote", title: "Ваш голос", targets: [...alive(r).filter((p) => p !== me).map((p) => p.id), 0], chosen: r.votes.get(me.id) ?? -1 });
   }
   return {
+    jailed: r.jailed, morning: r.morning,
     room: r.code, phase: r.phase, day: r.day, news: r.news,
     left: r.until ? Math.max(0, Math.ceil((r.until - now) / 1000)) : 0,
     me: me.id, host: me.id === r.host, alive: me.alive, mafia: inGame && isMaf(me),
@@ -215,16 +227,15 @@ function act(r, me, kind, target) {
 }
 
 function botVote(r, p) {
-  const others = alive(r).filter((t) => t !== p && !(isMaf(p) && isMaf(t)));
-  if (!others.length) return 0;
-  const ids = others.map((t) => t.id);
-  const known = p.known.filter((id) => ids.includes(id));
-  if (known.length) return known[0];
+  const ids = suspects(r, p).map((t) => t.id);
+  if (!ids.length) return 0;
+  const known = p.known.find((id) => ids.includes(id));
+  if (known) return known;
   const lead = [...r.votes]
     .filter(([from, to]) => ids.includes(to) && (!isMaf(p) || isMaf(byId(r, from))))
     .map(([, to]) => to);
-  if (lead.length && crypto.randomInt(100) < 70) return pickOne(lead);
-  return pickOne(ids);
+  if (lead.length > 1 && crypto.randomInt(100) < 45) return pickOne(lead);
+  return ids.includes(p.target) ? p.target : suspect(r, p).id;
 }
 
 // Ход бота. Бот знает только то, что знал бы игрок с его ролью.
@@ -245,7 +256,8 @@ function botMove(r, p, now) {
       const mates = alive(r).filter((m) => m !== p && isMaf(m));
       const aim = mates.map((m) => r.acts.get(m.id)?.kill).find((t) => options.includes(t));
       // даём живым напарникам выбрать первыми
-      if (aim === undefined && mates.some((m) => !m.bot) && r.until - now > 10000) return;
+      if (aim === undefined && options.includes(p.order)) choice = p.order;
+      else if (aim === undefined && mates.some((m) => !m.bot) && r.until - now > 10000) return;
       if (aim !== undefined) choice = aim;
     }
     act(r, p, kind, choice);
@@ -256,7 +268,115 @@ function addBot(r) {
   const used = r.players.map((p) => p.nick);
   const free = BOT_NAMES.map((n) => "🤖 " + n).filter((n) => !used.includes(n));
   const p = addPlayer(r, pickOne(free));
-  Object.assign(p, { bot: true, token: "", known: [], botAt: 0 });
+  Object.assign(p, { bot: true, token: "", known: [], sus: {}, botAt: 0 });
+}
+
+// ---------- что боты думают и говорят ----------
+const PHRASES = {
+  accuse: ["Мне кажется, {n} что-то скрывает.", "Я бы проверил(а) игрока {n}.", "{n} ведёт себя подозрительно.", "Мой голос сегодня за {n}.", "{n}, где ты был(а) этой ночью?"],
+  sure: ["{n} — мафия, я уверен(а). Голосуем!", "Поверьте мне: {n} из мафии.", "Не сомневайтесь, сажаем игрока {n}."],
+  defend: ["Это не я! Лучше присмотритесь к игроку {n}.", "Я мирный житель! {n}, зачем ты на меня давишь?", "Ошибаетесь. Мне подозрителен(на) {n}."],
+  agree: ["Согласен(на), {n} странный(ая).", "Да, я тоже думаю на игрока {n}.", "Возможно. Приглядимся к игроку {n}."],
+  doubt: ["Не уверен(а) насчёт игрока {n}.", "А доказательства против игрока {n} есть?"],
+  quiet: ["Пока никого не подозреваю.", "Надо подумать…", "Давайте не будем спешить."],
+};
+const nameOf = (p) => p.nick.replace("🤖 ", "");
+const phrase = (kind, t) => pickOne(PHRASES[kind]).replace("{n}", t ? nameOf(t) : "");
+
+// имя в тексте с учётом окончаний: «Вася», «Васю», «Васе»
+function mentions(text, p) {
+  const n = nameOf(p).toLowerCase();
+  const stem = (n.length > 2 ? n.slice(0, -1) : n).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|[^a-zа-яё0-9])${stem}[a-zа-яё]{0,2}($|[^a-zа-яё0-9])`, "i").test(text);
+}
+
+function suspects(r, p) {
+  return alive(r).filter((t) => t !== p && !(isMaf(p) && isMaf(t)));
+}
+
+function suspect(r, p) {
+  const c = suspects(r, p);
+  const known = c.find((t) => p.known.includes(t.id));
+  if (known) return known;
+  const score = new Map(c.map((t) => [t, (p.sus[t.id] || 0) + crypto.randomInt(150) / 100]));
+  return c.sort((a, b) => score.get(b) - score.get(a))[0];
+}
+
+function queue(r, p, text, delay) {
+  if (r.queue.length < 30) r.queue.push({ at: Date.now() + delay, id: p.id, text, phase: r.phase, day: r.day });
+}
+
+function planDay(r) {
+  for (const p of alive(r).filter((p) => p.bot)) {
+    const t = suspect(r, p);
+    if (!t) continue;
+    p.target = t.id;
+    const sure = p.known.includes(t.id);
+    if (sure || crypto.randomInt(100) < 75) {
+      const kind = sure ? "sure" : crypto.randomInt(100) < 80 ? "accuse" : "quiet";
+      queue(r, p, phrase(kind, t), crypto.randomInt(3000, 45000));
+    }
+  }
+}
+
+function planNight(r) {
+  const bot = alive(r).find((p) => p.bot && isMaf(p));
+  if (!bot || !alive(r).some((p) => isMaf(p) && !p.bot)) return;
+  const t = suspect(r, bot);
+  if (t) queue(r, bot, `Предлагаю убрать: ${nameOf(t)}. Что скажете?`, crypto.randomInt(2000, 5000));
+}
+
+// реакция ботов на сообщение живого игрока
+function hear(r, from, text) {
+  const bots = r.players.filter((p) => p.bot && (p.alive || r.phase === "lobby"));
+  if (!bots.length) return;
+  const later = () => crypto.randomInt(2000, 6000);
+  if (r.phase === "lobby" || r.phase === "end") {
+    if (/привет|здаров|хай|ку\b/i.test(text)) queue(r, pickOne(bots), pickOne(["Привет!", "Всем привет 👋", "Ну что, играем?"]), later());
+    return;
+  }
+  if (!from.alive) return;
+  const named = alive(r).filter((p) => p !== from && mentions(text, p));
+  if (r.phase === "night") {
+    const t = named.find((p) => !isMaf(p));
+    const mates = bots.filter(isMaf);
+    if (!t || !isMaf(from) || !mates.length) return;
+    mates.forEach((b) => (b.order = t.id));
+    queue(r, mates[0], `Принято, ${nameOf(t)}.`, later());
+    return;
+  }
+  if (r.phase !== "day" && r.phase !== "vote") return;
+  let replies = 0;
+  for (const b of bots) {
+    if (named.includes(b)) {
+      b.sus[from.id] = (b.sus[from.id] || 0) + 1;
+      b.target = suspect(r, b)?.id;
+      const t = byId(r, b.target);
+      if (t) { queue(r, b, phrase("defend", t), later()); replies++; }
+      continue;
+    }
+    const t = named.find((p) => suspects(r, b).includes(p));
+    if (!t) continue;
+    b.sus[t.id] = (b.sus[t.id] || 0) + 0.8;
+    const agrees = !b.known.includes(b.target) && crypto.randomInt(100) < 50;
+    if (agrees) b.target = t.id;
+    if (replies < 2 && crypto.randomInt(100) < 50) { queue(r, b, phrase(agrees ? "agree" : "doubt", t), later()); replies++; }
+  }
+  if (!named.length && /кто|думаете|подозрева/i.test(text)) {
+    const b = pickOne(bots);
+    const t = byId(r, b.target);
+    if (t?.alive) queue(r, b, phrase("accuse", t), later());
+  }
+}
+
+// боты запоминают, кто как голосовал
+function learn(r, out) {
+  for (const b of r.players.filter((p) => p.bot)) {
+    for (const [from, to] of r.votes) {
+      if (to === b.id) b.sus[from] = (b.sus[from] || 0) + 1;
+      if (out && r.reveal && to === out.id) b.sus[from] = (b.sus[from] || 0) + (isMaf(out) ? -1 : 0.7);
+    }
+  }
 }
 
 function say(r, me, raw) {
@@ -275,6 +395,7 @@ function say(r, me, raw) {
   }
   r.chat.push({ text: `${tag}${me.nick}: ${text}`, to });
   if (r.chat.length > 200) r.chat.shift();
+  if (!me.bot) hear(r, me, text);
 }
 
 function addPlayer(r, rawNick) {
@@ -317,7 +438,7 @@ function handle(q) {
     if (rooms.size >= MAX_ROOMS) throw new Fail("Сервер занят, попробуйте позже.");
     let code;
     do code = String(crypto.randomInt(1000, 10000)); while (rooms.has(code));
-    const r = { code, players: [], seq: 0, phase: "lobby", day: 0, news: "", until: 0, withRoles: true, reveal: true, open: q.open === true, chat: [], acts: new Map(), votes: new Map() };
+    const r = { code, players: [], seq: 0, phase: "lobby", day: 0, news: "", until: 0, queue: [], seqEvent: 0, jailed: null, morning: null, withRoles: true, reveal: true, open: q.open === true, chat: [], acts: new Map(), votes: new Map() };
     const p = addPlayer(r, q.nick);
     r.host = p.id;
     rooms.set(code, r);
@@ -351,6 +472,8 @@ function handle(q) {
         r.players = r.players.filter((p) => p.token || p.bot);
         r.players.forEach((p) => Object.assign(p, { alive: true, notes: [] }));
         r.news = "";
+        r.queue = [];
+        r.jailed = r.morning = null;
         begin(r, "lobby");
       }
       break;
@@ -375,6 +498,13 @@ function tick(now = Date.now()) {
     if (!host || now - host.seen > 30000) {
       const next = r.players.find((p) => p.token && now - p.seen < 15000);
       if (next) r.host = next.id;
+    }
+    const due = r.queue.filter((m) => now >= m.at);
+    r.queue = r.queue.filter((m) => now < m.at);
+    for (const m of due) {
+      const bot = byId(r, m.id);
+      if (!bot || m.phase !== r.phase || m.day !== r.day) continue;
+      if (bot.alive || r.phase === "lobby") say(r, bot, m.text);
     }
     const phase = r.phase, day = r.day;
     if (phase === "night" || phase === "vote") {
