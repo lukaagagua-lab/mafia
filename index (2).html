@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Мафия онлайн</title>
+<style>
+:root{color-scheme:dark;--bg:#12151f;--panel:#1d2230;--line:#333b50;--fg:#eef0f6;--mut:#9aa3b8;--red:#e8505b;--gold:#f2c14e}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.45 system-ui,sans-serif}
+main{max-width:520px;margin:0 auto;padding:24px 16px;display:flex;flex-direction:column;gap:14px}
+#view,#chat{display:flex;flex-direction:column;gap:14px}
+h1,h2,p{margin:0}h1{font-size:44px;color:var(--red)}h2{font-size:24px}
+.mut{color:var(--mut)}.gold{color:var(--gold)}.news{white-space:pre-line}
+button,input{font:inherit;color:var(--fg);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px;min-width:0}
+button{cursor:pointer;font-weight:600}button:disabled{opacity:.4;cursor:default}
+button.main{background:var(--red);border-color:var(--red)}button.on{border-color:var(--gold);box-shadow:inset 0 0 0 2px var(--gold)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}.grid button{overflow-wrap:anywhere}
+.card{background:var(--panel);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:8px}
+ul{margin:0;padding:0;list-style:none}li{padding:6px 0;border-bottom:1px solid var(--line)}li.dead{color:var(--mut);text-decoration:line-through}
+#log{height:180px;overflow-y:auto;background:var(--panel);border-radius:8px;padding:10px;overflow-wrap:anywhere}
+form{display:flex;gap:8px}form input{flex:1}
+#mute{position:fixed;top:8px;right:8px;z-index:30;padding:6px 10px}
+#cage{position:fixed;inset:0;z-index:20;background:rgba(8,9,14,.94);display:flex;align-items:center;justify-content:center;padding:16px;text-align:center}
+.cell{position:relative;width:min(340px,100%);height:380px;border:8px solid #6b7280;border-radius:12px;overflow:hidden;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:16px;overflow-wrap:anywhere}
+.cell b{font-size:34px}.cell span{color:var(--gold);font-size:22px}
+.bars{position:absolute;inset:0;display:flex;justify-content:space-evenly;transform:translateY(-102%);animation:drop .9s .7s cubic-bezier(.5,0,.8,.4) forwards}
+.bars i{width:10px;background:linear-gradient(90deg,#4b5563,#d1d5db,#4b5563)}
+.cell .info{position:relative;display:flex;flex-direction:column;gap:12px;background:rgba(18,21,31,.85);padding:12px 16px;border-radius:10px;z-index:1;max-width:100%}
+@keyframes drop{to{transform:none}}
+@media (prefers-reduced-motion:reduce){.bars{animation:none;transform:none}}
+</style>
+</head>
+<body>
+<button id="mute" aria-label="Звук"></button>
+<div id="cage" hidden></div>
+<main>
+  <div id="view"></div>
+  <p id="error" class="gold" role="alert"></p>
+  <div id="chat" hidden>
+    <h2>Чат</h2>
+    <div id="log"></div>
+    <form id="form"><input id="msg" maxlength="200" placeholder="Сообщение" autocomplete="off"><button>➤</button></form>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (t) => String(t).replace(/[&<>"']/g, (c) => "&#" + c.charCodeAt(0) + ";");
+const store = {
+  get(k) { try { return sessionStorage.getItem(k) || ""; } catch { return ""; } },
+  set(k, v) { try { sessionStorage.setItem(k, v); } catch {} },
+};
+let room = store.get("room"), token = store.get("token"), nick = store.get("nick");
+const invite = new URLSearchParams(location.search).get("room") || "";
+let state = null, list = [], showRole = false, shown = "", code = invite, open = false;
+
+// ---------- звуки (создаются в браузере, файлы не нужны) ----------
+let audio = null, out = null, muted = false;
+try { muted = localStorage.getItem("muted") === "1"; } catch {}
+function unlock() {
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return;
+  if (!audio) {
+    audio = new Ctx();
+    out = audio.createGain();
+    out.gain.value = 0.6; // общая громкость
+    out.connect(audio.destination);
+  }
+  if (audio.state === "suspended") audio.resume();
+}
+function envelope(at, dur, vol) {
+  const g = audio.createGain(), t = audio.currentTime + at;
+  g.gain.setValueAtTime(0.001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.015);
+  g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+  g.connect(out);
+  return g;
+}
+function tone(at, dur, from, to, type = "sine", vol = 0.3) {
+  const o = audio.createOscillator(), t = audio.currentTime + at;
+  o.type = type;
+  o.frequency.setValueAtTime(from, t);
+  o.frequency.exponentialRampToValueAtTime(to, t + dur);
+  o.connect(envelope(at, dur, vol));
+  o.start(t); o.stop(t + dur);
+}
+function noise(at, dur, cutoff, vol) {
+  const buf = audio.createBuffer(1, Math.ceil(audio.sampleRate * dur), audio.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const src = audio.createBufferSource(), f = audio.createBiquadFilter();
+  src.buffer = buf; f.frequency.value = cutoff;
+  src.connect(f); f.connect(envelope(at, dur, vol));
+  src.start(audio.currentTime + at);
+}
+const SOUNDS = {
+  heal: () => [523, 659, 784, 1047].forEach((f, i) => tone(i * 0.13, 0.5, f, f, "sine", 0.25)),
+  kill: () => { noise(0, 0.35, 1800, 0.5); tone(0, 0.4, 160, 40, "sine", 0.6); },
+  check: () => [0, 1, 2, 3, 4, 5].forEach((i) => tone(i * 0.25, 0.26, i % 2 ? 950 : 700, i % 2 ? 950 : 700, "triangle", 0.25)),
+  block: () => [0, 0.28].forEach((at) => { tone(at, 0.14, 500, 1900, "sine", 0.3); noise(at + 0.12, 0.05, 3000, 0.25); }),
+  jail: () => { noise(0, 0.15, 4000, 0.35); [180, 273, 419, 587].forEach((f) => tone(0, 1.1, f, f * 0.98, "square", 0.07)); },
+};
+function play(name) {
+  if (muted || !audio || !SOUNDS[name]) return;
+  SOUNDS[name]();
+}
+function muteLabel() { $("mute").textContent = muted ? "🔇" : "🔊"; }
+$("mute").addEventListener("click", () => {
+  muted = !muted;
+  try { localStorage.setItem("muted", muted ? "1" : "0"); } catch {}
+  unlock(); muteLabel();
+});
+muteLabel();
+document.addEventListener("pointerdown", unlock);
+
+// ---------- клетка и утренний выстрел ----------
+let seen = null, cageTimer = 0; // номер последнего показанного события
+function events(s) {
+  const latest = Math.max(s.jailed?.n || 0, s.morning?.n || 0);
+  if (seen === null || latest < seen) { seen = latest; return; }
+  if (s.morning && s.morning.n > seen && s.morning.dead) play("kill");
+  if (s.jailed && s.jailed.n > seen) {
+    $("cage").innerHTML = `<div class="cell"><div class="bars">${"<i></i>".repeat(7)}</div>
+      <div class="info"><p>Город посадил</p><b>${esc(s.jailed.nick)}</b>${s.jailed.role ? `<span>${esc(s.jailed.role)}</span>` : ""}</div></div>`;
+    $("cage").hidden = false;
+    setTimeout(() => play("jail"), 1500);
+    clearTimeout(cageTimer);
+    cageTimer = setTimeout(() => ($("cage").hidden = true), 5500);
+  }
+  seen = latest;
+}
+$("cage").addEventListener("click", () => ($("cage").hidden = true));
+
+async function api(op, data = {}) {
+  const res = await fetch("/api", { method: "POST", body: JSON.stringify({ op, room, token, ...data }) });
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.error);
+  return json;
+}
+
+function forget() {
+  room = token = ""; state = null; showRole = false;
+  store.set("room", ""); store.set("token", "");
+}
+
+async function run(op, data) {
+  try {
+    $("error").textContent = "";
+    const r = await api(op, data);
+    if (r.token) {
+      room = r.room; token = r.token;
+      store.set("room", room); store.set("token", token);
+      history.replaceState(null, "", "?room=" + room);
+      return refresh();
+    }
+    if (r.gone) { forget(); history.replaceState(null, "", location.pathname); return refresh(); }
+    state = r;
+    render();
+  } catch (e) {
+    $("error").textContent = e.message === "Failed to fetch" ? "Нет связи с сервером." : e.message;
+  }
+}
+
+async function refresh() {
+  try {
+    if (token) state = await api("state");
+    else list = (await api("list")).rooms;
+    render();
+  } catch (e) {
+    if (token && /не найдена|не в этой/.test(e.message)) {
+      forget();
+      $("error").textContent = e.message;
+      render();
+    }
+  }
+}
+
+const btn = (text, a, v = "", cls = "", off = false) =>
+  `<button class="${cls}" data-a="${a}" data-v="${v}" ${off ? "disabled" : ""}>${text}</button>`;
+
+function menu() {
+  return `<h1>МАФИЯ</h1><p class="mut">Онлайн, от 4 до 10 игроков, каждый со своего устройства.</p>
+  <input id="nick" maxlength="16" placeholder="Ваше имя" value="${esc(nick)}">
+  <input id="code" maxlength="4" inputmode="numeric" placeholder="Код комнаты" value="${esc(code)}">
+  ${btn("Войти по коду", "join", "", "main")}
+  ${btn(open ? "Новая комната видна всем: да" : "Новая комната видна всем: нет", "open")}
+  ${btn("Создать комнату", "create")}
+  <h2>Открытые комнаты</h2>
+  ${list.length ? list.map((r) => btn(`${esc(r.host)} · ${r.count}/10 · код ${r.code}`, "pick", r.code)).join("") : '<p class="mut">Пока нет. Создайте свою.</p>'}`;
+}
+
+const playerList = (s) => "<ul>" + s.players.map((p) =>
+  `<li class="${p.alive ? "" : "dead"}">${esc(p.nick)}${p.id === s.me ? " (вы)" : ""}${p.host ? " ★" : ""}` +
+  `${p.role && (s.phase === "end" || (p.id !== s.me && (showRole || !p.alive))) ? " — " + p.role : ""}` +
+  `${p.aim && showRole ? " · целится в " + esc(p.aim) : ""}${p.online ? "" : " · нет связи"}</li>`).join("") + "</ul>";
+
+function lobby(s) {
+  const n = s.players.length;
+  return `<h2>Комната ${s.room}: ${n} из 10</h2>${btn("Скопировать ссылку для друзей", "copy")}
+  <p class="mut" id="link" style="overflow-wrap:anywhere;user-select:all">${esc(location.origin + location.pathname + "?room=" + s.room)}</p>
+  ${playerList(s)}
+  ${s.host ? `<div class="grid">${btn("🤖 Добавить бота", "addbot", "", "", n >= 10)}${btn("Убрать бота", "delbot", "", "", !s.players.some((p) => p.bot))}</div>
+    <div class="grid">${btn("Классика", "mode", "0", s.withRoles ? "" : "on")}${btn("С ролями", "mode", "1", s.withRoles ? "on" : "")}</div>
+    ${btn("Роль выбывшего: " + (s.reveal ? "открывается" : "скрыта"), "reveal")}
+    ${btn(n < 4 ? "Нужно ещё игроков: " + (4 - n) : "Начать игру", "start", "", "main", n < 4)}`
+    : `<p>Режим: ${s.withRoles ? "с ролями" : "классический"}. Ждём хоста.</p>`}
+  ${btn("Выйти из комнаты", "leave")}`;
+}
+
+function game(s) {
+  const title = { night: "Ночь " + (s.day + 1), day: "День " + s.day + ": обсуждение", vote: "Голосование", end: "Игра окончена" }[s.phase];
+  const name = (id) => id === 0 ? "Никого" : esc(s.players.find((p) => p.id === id).nick);
+  // роль скрыта, пока игрок сам её не откроет: сосед не подглядит
+  const card = showRole
+    ? `<div class="card"><h2 class="${s.mafia ? "gold" : ""}">${s.role}</h2><p>${s.hint}</p>${s.notes.map((t) => `<p class="gold">${esc(t)}</p>`).join("")}${btn("Скрыть", "role")}</div>`
+    : btn("Показать мою роль и сведения", "role", "", "main");
+  let actions = "";
+  if (s.phase === "night") {
+    // ночные кнопки видны только вместе с ролью, чтобы экран не выдавал игрока
+    if (!showRole) actions = '<p class="mut">Город спит. Откройте роль, чтобы сделать ход.</p>';
+    else if (!s.choices.length) actions = '<p class="mut">У вас нет ночного действия. Ждите утра.</p>';
+  }
+  if (s.phase !== "night" || showRole) {
+    actions += s.choices.map((c) => `<h2>${c.title}</h2><div class="grid">${c.targets.map((t) =>
+      btn(name(t), "act", c.kind + ":" + t, c.chosen === t ? "on" : "")).join("")}</div>`).join("");
+  }
+  return `<h2>${title}${s.phase === "end" ? "" : ' · <span id="left"></span>'}</h2>
+  <p class="news">${esc(s.news)}</p>${card}
+  ${s.alive || s.phase === "end" ? "" : '<p class="mut">Вы выбыли. Наблюдайте и пишите другим выбывшим.</p>'}
+  ${actions}<h2>Игроки</h2>${playerList(s)}
+  ${s.host ? (s.phase === "end"
+    ? btn("Новая партия, роли заново", "start", "", "main") + btn("В лобби", "lobby")
+    : btn("Хост: завершить фазу", "skip")) : ""}
+  ${btn("Выйти из комнаты", "leave")}`;
+}
+
+let copied = false;
+function render() {
+  if (!token || !state) { seen = null; $("cage").hidden = true; }
+  else events(state);
+  const html = !token || !state ? menu() : state.phase === "lobby" ? lobby(state) : game(state);
+  // перерисовываем только при изменениях, чтобы не сбивать ввод и нажатия
+  if (html !== shown) {
+    const focus = document.activeElement?.id, pos = document.activeElement?.selectionStart;
+    $("view").innerHTML = shown = html;
+    if (focus === "nick" || focus === "code") { $(focus).focus(); $(focus).setSelectionRange(pos, pos); }
+  }
+  $("chat").hidden = !token || !state;
+  if (!token || !state) return;
+  if ($("left")) $("left").textContent = state.left + " с";
+  const log = $("log"), text = state.chat.filter((m) => showRole || state.phase === "end" || !m.startsWith("[мафия]")).map((m) => `<div>${esc(m)}</div>`).join("");
+  if (log.dataset.text !== text) {
+    log.innerHTML = log.dataset.text = text;
+    log.scrollTop = log.scrollHeight;
+  }
+}
+
+$("view").addEventListener("input", (e) => {
+  if (e.target.id === "nick") { nick = e.target.value; store.set("nick", nick); }
+  if (e.target.id === "code") code = e.target.value;
+});
+
+$("view").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-a]");
+  if (!b || b.disabled) return;
+  const a = b.dataset.a, v = b.dataset.v, s = state;
+  if (a === "create") run("create", { nick, open });
+  else if (a === "join") run("join", { room: code.trim(), nick });
+  else if (a === "pick") { code = v; run("join", { room: v, nick }); }
+  else if (a === "open") { open = !open; render(); }
+  else if (a === "role") { showRole = !showRole; render(); }
+  else if (a === "mode") run("settings", { withRoles: v === "1", reveal: s.reveal });
+  else if (a === "reveal") run("settings", { withRoles: s.withRoles, reveal: !s.reveal });
+  else if (a === "start") { showRole = false; run("start"); }
+  else if (a === "skip") run("skip", { phase: s.phase, day: s.day });
+  else if (a === "act") {
+    const [kind, target] = v.split(":");
+    unlock();
+    if (s.phase === "night") play(kind);
+    run("act", { kind, target: Number(target), phase: s.phase, day: s.day });
+  } else if (a === "copy") {
+    navigator.clipboard?.writeText($("link").textContent).then(() => (b.textContent = "Скопировано"), () => {});
+  } else run(a);
+});
+
+$("form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const text = $("msg").value.trim();
+  if (text) { $("msg").value = ""; run("say", { text }); }
+});
+
+render();
+(async function loop() {
+  await refresh();
+  setTimeout(loop, 1500);
+})();
+</script>
+</body>
+</html>
