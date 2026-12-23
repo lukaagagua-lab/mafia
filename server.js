@@ -1,0 +1,351 @@
+// Сервер «Мафии». Без сторонних библиотек: node server.js
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+
+const TIMES = { night: 45, day: 120, vote: 45 };
+const MIN = 4, MAX = 10, MAX_ROOMS = 200;
+const ROLES = {
+  civ: ["Мирный житель", "Ищите мафию обсуждением и голосованием."],
+  mafia: ["Мафия", "Ночью вместе со своими выбираете жертву."],
+  don: ["Дон мафии", "Выбираете жертву и ищете шерифа. При равенстве решает ваш голос."],
+  sheriff: ["Шериф", "Ночью проверяете, мафия ли игрок."],
+  doctor: ["Доктор", "Спасаете одного игрока. Нельзя одного и того же две ночи подряд."],
+  lover: ["Любовница", "Отменяете ночное действие игрока. Нельзя одного и того же две ночи подряд."],
+  maniac: ["Маньяк", "Играете один. Убиваете каждую ночь и должны остаться последним."],
+};
+const TITLES = { kill: "Кого убить?", don: "Где шериф?", check: "Кого проверить?", heal: "Кого лечить?", block: "Кого отвлечь?" };
+const rooms = new Map();
+
+class Fail extends Error {}
+const shuffle = (a) => {
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+};
+const isMaf = (p) => p.role === "mafia" || p.role === "don";
+const alive = (r) => r.players.filter((p) => p.alive);
+const byId = (r, id) => r.players.find((p) => p.id === id);
+const clean = (s, n) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, n);
+
+function deck(n, withRoles) {
+  const m = n <= 6 ? 1 : n <= 8 ? 2 : 3;
+  const d = Array(m).fill("mafia");
+  if (withRoles) {
+    if (m > 1) d[0] = "don";
+    d.push("sheriff");
+    if (n >= 5) d.push("doctor");
+    if (n >= 7) d.push("lover");
+    if (n >= 8) d.push("maniac");
+  }
+  while (d.length < n) d.push("civ");
+  return shuffle(d);
+}
+
+function begin(r, phase, now = Date.now()) {
+  r.phase = phase;
+  r.until = TIMES[phase] ? now + TIMES[phase] * 1000 : 0;
+  r.acts = new Map();
+  r.votes = new Map();
+}
+
+function start(r) {
+  if (r.players.length < MIN) throw new Fail(`Нужно минимум ${MIN} игрока.`);
+  shuffle(r.players); // порядок в списке ничего не говорит о ролях
+  const d = deck(r.players.length, r.withRoles);
+  r.players.forEach((p, i) => Object.assign(p, { role: d[i], alive: true, last: 0, notes: [] }));
+  r.day = 0;
+  r.chat = [];
+  r.news = "Роли розданы. Город засыпает.";
+  begin(r, "night");
+}
+
+function needs(r, p) {
+  if (r.phase !== "night" || !p.alive) return [];
+  return { mafia: ["kill"], don: ["kill", "don"], sheriff: ["check"], doctor: ["heal"], lover: ["block"], maniac: ["kill"] }[p.role] || [];
+}
+
+function targets(r, p, kind) {
+  return alive(r).filter((t) => {
+    if ((kind === "heal" || kind === "block") && t.id === p.last) return false;
+    if (kind !== "heal" && t.id === p.id) return false;
+    if ((kind === "kill" || kind === "don") && isMaf(p) && isMaf(t)) return false;
+    return true;
+  }).map((t) => t.id);
+}
+
+function complete(r) {
+  if (r.phase === "night") {
+    const done = alive(r).every((p) => needs(r, p).every((k) => r.acts.get(p.id)?.[k] !== undefined || !targets(r, p, k).length));
+    if (done) advance(r);
+  } else if (r.phase === "vote") {
+    if (alive(r).every((p) => r.votes.has(p.id))) advance(r);
+  }
+}
+
+function advance(r) {
+  if (r.phase === "night") endNight(r);
+  else if (r.phase === "day") {
+    r.news = "Голосование: кого посадить?";
+    begin(r, "vote");
+  } else if (r.phase === "vote") endVote(r);
+}
+
+const describe = (r, p) => (r.reveal ? `${p.nick} (${ROLES[p.role][0]})` : p.nick);
+
+function endNight(r) {
+  r.day++;
+  const find = (role) => alive(r).find((p) => p.role === role);
+  const act = (p, k) => r.acts.get(p.id)?.[k];
+  const lover = find("lover"), doctor = find("doctor");
+  let blocked = 0, healed = 0;
+  if (lover) blocked = lover.last = act(lover, "block") || 0;
+  if (doctor) healed = doctor.last = doctor.id === blocked ? 0 : act(doctor, "heal") || 0;
+
+  const count = new Map(), shots = [];
+  let donPick = 0;
+  for (const p of alive(r)) {
+    if (p.id === blocked) {
+      if (needs(r, p).length) p.notes.push(`Ночь ${r.day}: вам помешали, действие не сработало.`);
+      continue;
+    }
+    const kill = act(p, "kill");
+    if (kill !== undefined) {
+      if (isMaf(p)) {
+        count.set(kill, (count.get(kill) || 0) + 1);
+        if (p.role === "don") donPick = kill;
+      } else shots.push(kill);
+    }
+    const check = act(p, "check");
+    if (check !== undefined) p.notes.push(`Ночь ${r.day}: ${byId(r, check).nick} — ${isMaf(byId(r, check)) ? "МАФИЯ" : "не мафия"}.`);
+    const don = act(p, "don");
+    if (don !== undefined) p.notes.push(`Ночь ${r.day}: ${byId(r, don).nick} — ${byId(r, don).role === "sheriff" ? "ШЕРИФ" : "не шериф"}.`);
+  }
+  if (count.size) {
+    const best = Math.max(...count.values());
+    const top = [...count.keys()].filter((t) => count.get(t) === best);
+    shots.push(top.includes(donPick) ? donPick : top[crypto.randomInt(top.length)]);
+  }
+  const dead = [...new Set(shots)].filter((id) => id !== healed).map((id) => byId(r, id));
+  dead.forEach((p) => (p.alive = false));
+  r.news = dead.length
+    ? `Утро ${r.day}. Погибли: ${dead.map((p) => describe(r, p)).join(", ")}.`
+    : `Утро ${r.day}. Этой ночью никто не погиб.`;
+  begin(r, "day");
+  checkWin(r);
+}
+
+function endVote(r) {
+  const count = new Map(), lines = [];
+  for (const [from, to] of r.votes) {
+    if (to) count.set(to, (count.get(to) || 0) + 1);
+    lines.push(`${byId(r, from).nick} → ${to ? byId(r, to).nick : "никого"}`);
+  }
+  const skip = [...r.votes.values()].filter((v) => v === 0).length;
+  const best = Math.max(0, ...count.values());
+  const top = [...count.keys()].filter((t) => count.get(t) === best);
+  const out = top.length === 1 && best > skip ? byId(r, top[0]) : null;
+  if (out) out.alive = false;
+  r.news = out ? `Город посадил: ${describe(r, out)}.` : "Город никого не посадил.";
+  if (lines.length) r.news += "\nГолоса: " + lines.join(", ");
+  begin(r, "night");
+  checkWin(r);
+}
+
+function checkWin(r) {
+  if (r.phase === "lobby" || r.phase === "end") return;
+  const a = alive(r);
+  const maf = a.filter(isMaf).length;
+  const maniac = a.some((p) => p.role === "maniac");
+  let w = "";
+  if (!a.length) w = "Ничья: никто не выжил.";
+  else if (maniac && a.length <= 2) w = "Победил маньяк!";
+  else if (!maf && !maniac) w = "Победили мирные жители!";
+  else if (!maniac && maf >= a.length - maf) w = "Победила мафия!";
+  if (w) {
+    r.news += "\n\n" + w;
+    begin(r, "end");
+  }
+}
+
+// Личный снимок комнаты: игрок получает только то, что ему можно знать.
+function view(r, me, now = Date.now()) {
+  const inGame = r.phase !== "lobby";
+  const players = r.players.map((p) => {
+    const known = inGame && (p === me || r.phase === "end" || (!p.alive && r.reveal) || (isMaf(me) && isMaf(p)));
+    const pick = r.phase === "night" && isMaf(me) && isMaf(p) && p !== me ? r.acts.get(p.id)?.kill : undefined;
+    return {
+      id: p.id, nick: p.nick, alive: p.alive, host: p.id === r.host,
+      online: now - p.seen < 15000,
+      role: known ? ROLES[p.role][0] : "",
+      aim: pick ? byId(r, pick).nick : "",
+    };
+  });
+  const choices = needs(r, me).map((k) => ({ kind: k, title: TITLES[k], targets: targets(r, me, k), chosen: r.acts.get(me.id)?.[k] ?? -1 }));
+  if (r.phase === "vote" && me.alive) {
+    choices.push({ kind: "vote", title: "Ваш голос", targets: [...alive(r).filter((p) => p !== me).map((p) => p.id), 0], chosen: r.votes.get(me.id) ?? -1 });
+  }
+  return {
+    room: r.code, phase: r.phase, day: r.day, news: r.news,
+    left: r.until ? Math.max(0, Math.ceil((r.until - now) / 1000)) : 0,
+    me: me.id, host: me.id === r.host, alive: me.alive, mafia: inGame && isMaf(me),
+    role: inGame ? ROLES[me.role][0] : "", hint: inGame ? ROLES[me.role][1] : "",
+    notes: me.notes, players, choices,
+    withRoles: r.withRoles, reveal: r.reveal, open: r.open,
+    chat: r.chat.filter((m) => !m.to || m.to.includes(me.id)).slice(-40).map((m) => m.text),
+  };
+}
+
+function say(r, me, raw) {
+  const text = clean(raw, 200);
+  if (!text) return;
+  let to = null, tag = "";
+  if (r.phase !== "lobby" && r.phase !== "end") {
+    if (!me.alive) {
+      to = r.players.filter((p) => !p.alive).map((p) => p.id);
+      tag = "[выбывшие] ";
+    } else if (r.phase === "night") {
+      if (!isMaf(me)) throw new Fail("Ночью город спит.");
+      to = r.players.filter(isMaf).map((p) => p.id);
+      tag = "[мафия] ";
+    }
+  }
+  r.chat.push({ text: `${tag}${me.nick}: ${text}`, to });
+  if (r.chat.length > 200) r.chat.shift();
+}
+
+function addPlayer(r, rawNick) {
+  if (r.phase !== "lobby") throw new Fail("Игра в этой комнате уже идёт.");
+  if (r.players.length >= MAX) throw new Fail("Комната заполнена.");
+  const nick = clean(rawNick, 16);
+  if (!nick) throw new Fail("Введите имя.");
+  let unique = nick;
+  for (let i = 2; r.players.some((p) => p.nick === unique); i++) unique = `${nick} ${i}`;
+  const p = { id: ++r.seq, token: crypto.randomUUID(), nick: unique, role: "civ", alive: true, last: 0, notes: [], seen: Date.now() };
+  r.players.push(p);
+  return p;
+}
+
+function leave(r, me) {
+  if (r.phase === "lobby" || r.phase === "end") {
+    r.players = r.players.filter((p) => p !== me);
+  } else {
+    me.token = "";
+    me.seen = 0;
+    if (me.alive) {
+      me.alive = false;
+      r.acts.delete(me.id);
+      r.votes.delete(me.id);
+      r.news += `\n${me.nick} вышел из игры.`;
+      checkWin(r);
+      complete(r);
+    }
+  }
+  if (!r.players.some((p) => p.token)) rooms.delete(r.code);
+  else if (r.host === me.id) r.host = r.players.find((p) => p.token).id;
+}
+
+function handle(q) {
+  if (q.op === "list") {
+    return { rooms: [...rooms.values()].filter((r) => r.open && r.phase === "lobby" && r.players.length < MAX)
+      .map((r) => ({ code: r.code, host: byId(r, r.host)?.nick || "", count: r.players.length })) };
+  }
+  if (q.op === "create") {
+    if (rooms.size >= MAX_ROOMS) throw new Fail("Сервер занят, попробуйте позже.");
+    let code;
+    do code = String(crypto.randomInt(1000, 10000)); while (rooms.has(code));
+    const r = { code, players: [], seq: 0, phase: "lobby", day: 0, news: "", until: 0, withRoles: true, reveal: true, open: q.open === true, chat: [], acts: new Map(), votes: new Map() };
+    const p = addPlayer(r, q.nick);
+    r.host = p.id;
+    rooms.set(code, r);
+    return { token: p.token, room: code };
+  }
+  const r = rooms.get(String(q.room));
+  if (!r) throw new Fail("Комната не найдена.");
+  if (q.op === "join") return { token: addPlayer(r, q.nick).token, room: r.code };
+
+  const me = r.players.find((p) => p.token && p.token === q.token);
+  if (!me) throw new Fail("Вы не в этой комнате.");
+  me.seen = Date.now();
+  const host = () => { if (me.id !== r.host) throw new Fail("Это может только хост."); };
+  switch (q.op) {
+    case "state": break;
+    case "settings":
+      host();
+      if (r.phase === "lobby") { r.withRoles = q.withRoles === true; r.reveal = q.reveal === true; }
+      break;
+    case "start": host(); if (r.phase === "lobby" || r.phase === "end") start(r); break;
+    case "lobby":
+      host();
+      if (r.phase === "end") {
+        r.players = r.players.filter((p) => p.token);
+        r.players.forEach((p) => Object.assign(p, { alive: true, notes: [] }));
+        r.news = "";
+        begin(r, "lobby");
+      }
+      break;
+    case "skip": host(); if (q.phase === r.phase && q.day === r.day) advance(r); break;
+    case "act":
+      // phase и day защищают от опоздавшего нажатия из прошлой фазы
+      if (q.phase !== r.phase || q.day !== r.day) break;
+      if (r.phase === "night" && needs(r, me).includes(q.kind) && targets(r, me, q.kind).includes(q.target)) {
+        r.acts.set(me.id, { ...r.acts.get(me.id), [q.kind]: q.target });
+        complete(r);
+      } else if (r.phase === "vote" && q.kind === "vote" && me.alive && (q.target === 0 || (q.target !== me.id && byId(r, q.target)?.alive))) {
+        r.votes.set(me.id, q.target);
+        complete(r);
+      }
+      break;
+    case "say": say(r, me, q.text); break;
+    case "leave": leave(r, me); return { gone: true };
+    default: throw new Fail("Неизвестная команда.");
+  }
+  return view(r, me);
+}
+
+function tick(now = Date.now()) {
+  for (const r of rooms.values()) {
+    if (r.phase === "lobby") r.players = r.players.filter((p) => now - p.seen < 5 * 60000);
+    if (!r.players.some((p) => now - p.seen < 30 * 60000)) { rooms.delete(r.code); continue; }
+    const host = byId(r, r.host);
+    if (!host || now - host.seen > 30000) {
+      const next = r.players.find((p) => p.token && now - p.seen < 15000);
+      if (next) r.host = next.id;
+    }
+    if (r.until && now >= r.until) advance(r);
+  }
+}
+
+const server = http.createServer((req, res) => {
+  const send = (code, type, body) => {
+    res.writeHead(code, { "Content-Type": type + "; charset=utf-8", "Cache-Control": "no-store" });
+    res.end(body);
+  };
+  if (req.method === "GET" && req.url.split("?")[0] === "/") {
+    return send(200, "text/html", fs.readFileSync(path.join(__dirname, "index.html")));
+  }
+  if (req.method !== "POST" || req.url !== "/api") return send(404, "text/plain", "Не найдено");
+  let body = "";
+  req.on("data", (chunk) => {
+    body += chunk;
+    if (body.length > 4000) req.destroy();
+  });
+  req.on("end", () => {
+    try {
+      send(200, "application/json", JSON.stringify(handle(JSON.parse(body) || {})));
+    } catch (e) {
+      if (!(e instanceof Fail) && !(e instanceof SyntaxError)) console.error(e);
+      send(400, "application/json", JSON.stringify({ error: e instanceof Fail ? e.message : "Ошибка запроса." }));
+    }
+  });
+});
+
+if (require.main === module) {
+  setInterval(tick, 500);
+  const port = process.env.PORT || 3000;
+  server.listen(port, () => console.log(`Мафия запущена: http://localhost:${port}`));
+}
+module.exports = { server, handle, tick, rooms };
