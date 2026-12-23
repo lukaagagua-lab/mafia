@@ -17,6 +17,8 @@ const ROLES = {
 };
 const TITLES = { kill: "Кого убить?", don: "Где шериф?", check: "Кого проверить?", heal: "Кого лечить?", block: "Кого отвлечь?" };
 const rooms = new Map();
+const BOT_NAMES = ["Вася", "Гена", "Зина", "Боб", "Жора", "Люся", "Толик", "Нюра", "Федя", "Клава"];
+const pickOne = (a) => a[crypto.randomInt(a.length)];
 
 class Fail extends Error {}
 const shuffle = (a) => {
@@ -50,13 +52,15 @@ function begin(r, phase, now = Date.now()) {
   r.until = TIMES[phase] ? now + TIMES[phase] * 1000 : 0;
   r.acts = new Map();
   r.votes = new Map();
+  // боты «думают» несколько секунд, чтобы фаза не пролетала мгновенно
+  r.players.forEach((p) => { if (p.bot) p.botAt = now + crypto.randomInt(3000, phase === "vote" ? 20000 : 12000); });
 }
 
 function start(r) {
   if (r.players.length < MIN) throw new Fail(`Нужно минимум ${MIN} игрока.`);
   shuffle(r.players); // порядок в списке ничего не говорит о ролях
   const d = deck(r.players.length, r.withRoles);
-  r.players.forEach((p, i) => Object.assign(p, { role: d[i], alive: true, last: 0, notes: [] }));
+  r.players.forEach((p, i) => Object.assign(p, { role: d[i], alive: true, last: 0, notes: [], known: [] }));
   r.day = 0;
   r.chat = [];
   r.news = "Роли розданы. Город засыпает.";
@@ -120,6 +124,7 @@ function endNight(r) {
       } else shots.push(kill);
     }
     const check = act(p, "check");
+    if (check !== undefined && isMaf(byId(r, check))) p.known.push(check);
     if (check !== undefined) p.notes.push(`Ночь ${r.day}: ${byId(r, check).nick} — ${isMaf(byId(r, check)) ? "МАФИЯ" : "не мафия"}.`);
     const don = act(p, "don");
     if (don !== undefined) p.notes.push(`Ночь ${r.day}: ${byId(r, don).nick} — ${byId(r, don).role === "sheriff" ? "ШЕРИФ" : "не шериф"}.`);
@@ -178,8 +183,8 @@ function view(r, me, now = Date.now()) {
     const known = inGame && (p === me || r.phase === "end" || (!p.alive && r.reveal) || (isMaf(me) && isMaf(p)));
     const pick = r.phase === "night" && isMaf(me) && isMaf(p) && p !== me ? r.acts.get(p.id)?.kill : undefined;
     return {
-      id: p.id, nick: p.nick, alive: p.alive, host: p.id === r.host,
-      online: now - p.seen < 15000,
+      id: p.id, nick: p.nick, alive: p.alive, host: p.id === r.host, bot: Boolean(p.bot),
+      online: p.bot || now - p.seen < 15000,
       role: known ? ROLES[p.role][0] : "",
       aim: pick ? byId(r, pick).nick : "",
     };
@@ -197,6 +202,61 @@ function view(r, me, now = Date.now()) {
     withRoles: r.withRoles, reveal: r.reveal, open: r.open,
     chat: r.chat.filter((m) => !m.to || m.to.includes(me.id)).slice(-40).map((m) => m.text),
   };
+}
+
+function act(r, me, kind, target) {
+  if (r.phase === "night" && needs(r, me).includes(kind) && targets(r, me, kind).includes(target)) {
+    r.acts.set(me.id, { ...r.acts.get(me.id), [kind]: target });
+    complete(r);
+  } else if (r.phase === "vote" && kind === "vote" && me.alive && (target === 0 || (target !== me.id && byId(r, target)?.alive))) {
+    r.votes.set(me.id, target);
+    complete(r);
+  }
+}
+
+function botVote(r, p) {
+  const others = alive(r).filter((t) => t !== p && !(isMaf(p) && isMaf(t)));
+  if (!others.length) return 0;
+  const ids = others.map((t) => t.id);
+  const known = p.known.filter((id) => ids.includes(id));
+  if (known.length) return known[0];
+  const lead = [...r.votes]
+    .filter(([from, to]) => ids.includes(to) && (!isMaf(p) || isMaf(byId(r, from))))
+    .map(([, to]) => to);
+  if (lead.length && crypto.randomInt(100) < 70) return pickOne(lead);
+  return pickOne(ids);
+}
+
+// Ход бота. Бот знает только то, что знал бы игрок с его ролью.
+function botMove(r, p, now) {
+  if (!p.alive || now < p.botAt) return;
+  if (r.phase === "vote") {
+    if (!r.votes.has(p.id)) act(r, p, "vote", botVote(r, p));
+    return;
+  }
+  const phase = r.phase, day = r.day;
+  for (const kind of needs(r, p)) {
+    if (r.phase !== phase || r.day !== day) return;
+    if (r.acts.get(p.id)?.[kind] !== undefined) continue;
+    const options = targets(r, p, kind);
+    if (!options.length) continue;
+    let choice = pickOne(options);
+    if (kind === "kill" && isMaf(p)) {
+      const mates = alive(r).filter((m) => m !== p && isMaf(m));
+      const aim = mates.map((m) => r.acts.get(m.id)?.kill).find((t) => options.includes(t));
+      // даём живым напарникам выбрать первыми
+      if (aim === undefined && mates.some((m) => !m.bot) && r.until - now > 10000) return;
+      if (aim !== undefined) choice = aim;
+    }
+    act(r, p, kind, choice);
+  }
+}
+
+function addBot(r) {
+  const used = r.players.map((p) => p.nick);
+  const free = BOT_NAMES.map((n) => "🤖 " + n).filter((n) => !used.includes(n));
+  const p = addPlayer(r, pickOne(free));
+  Object.assign(p, { bot: true, token: "", known: [], botAt: 0 });
 }
 
 function say(r, me, raw) {
@@ -273,6 +333,13 @@ function handle(q) {
   const host = () => { if (me.id !== r.host) throw new Fail("Это может только хост."); };
   switch (q.op) {
     case "state": break;
+    case "addbot": host(); addBot(r); break;
+    case "delbot": {
+      host();
+      const i = r.players.map((p) => Boolean(p.bot)).lastIndexOf(true);
+      if (r.phase === "lobby" && i >= 0) r.players.splice(i, 1);
+      break;
+    }
     case "settings":
       host();
       if (r.phase === "lobby") { r.withRoles = q.withRoles === true; r.reveal = q.reveal === true; }
@@ -281,7 +348,7 @@ function handle(q) {
     case "lobby":
       host();
       if (r.phase === "end") {
-        r.players = r.players.filter((p) => p.token);
+        r.players = r.players.filter((p) => p.token || p.bot);
         r.players.forEach((p) => Object.assign(p, { alive: true, notes: [] }));
         r.news = "";
         begin(r, "lobby");
@@ -291,13 +358,7 @@ function handle(q) {
     case "act":
       // phase и day защищают от опоздавшего нажатия из прошлой фазы
       if (q.phase !== r.phase || q.day !== r.day) break;
-      if (r.phase === "night" && needs(r, me).includes(q.kind) && targets(r, me, q.kind).includes(q.target)) {
-        r.acts.set(me.id, { ...r.acts.get(me.id), [q.kind]: q.target });
-        complete(r);
-      } else if (r.phase === "vote" && q.kind === "vote" && me.alive && (q.target === 0 || (q.target !== me.id && byId(r, q.target)?.alive))) {
-        r.votes.set(me.id, q.target);
-        complete(r);
-      }
+      act(r, me, q.kind, q.target);
       break;
     case "say": say(r, me, q.text); break;
     case "leave": leave(r, me); return { gone: true };
@@ -308,12 +369,19 @@ function handle(q) {
 
 function tick(now = Date.now()) {
   for (const r of rooms.values()) {
-    if (r.phase === "lobby") r.players = r.players.filter((p) => now - p.seen < 5 * 60000);
-    if (!r.players.some((p) => now - p.seen < 30 * 60000)) { rooms.delete(r.code); continue; }
+    if (r.phase === "lobby") r.players = r.players.filter((p) => p.bot || now - p.seen < 5 * 60000);
+    if (!r.players.some((p) => !p.bot && now - p.seen < 30 * 60000)) { rooms.delete(r.code); continue; }
     const host = byId(r, r.host);
     if (!host || now - host.seen > 30000) {
       const next = r.players.find((p) => p.token && now - p.seen < 15000);
       if (next) r.host = next.id;
+    }
+    const phase = r.phase, day = r.day;
+    if (phase === "night" || phase === "vote") {
+      for (const p of r.players) {
+        if (r.phase !== phase || r.day !== day) break;
+        if (p.bot) botMove(r, p, now);
+      }
     }
     if (r.until && now >= r.until) advance(r);
   }

@@ -111,7 +111,8 @@ function lobby(s) {
   return `<h2>Комната ${s.room}: ${n} из 10</h2>${btn("Скопировать ссылку для друзей", "copy")}
   <p class="mut" id="link" style="overflow-wrap:anywhere;user-select:all">${esc(location.origin + location.pathname + "?room=" + s.room)}</p>
   ${playerList(s)}
-  ${s.host ? `<div class="grid">${btn("Классика", "mode", "0", s.withRoles ? "" : "on")}${btn("С ролями", "mode", "1", s.withRoles ? "on" : "")}</div>
+  ${s.host ? `<div class="grid">${btn("🤖 Добавить бота", "addbot", "", "", n >= 10)}${btn("Убрать бота", "delbot", "", "", !s.players.some((p) => p.bot))}</div>
+    <div class="grid">${btn("Классика", "mode", "0", s.withRoles ? "" : "on")}${btn("С ролями", "mode", "1", s.withRoles ? "on" : "")}</div>
     ${btn("Роль выбывшего: " + (s.reveal ? "открывается" : "скрыта"), "reveal")}
     ${btn(n < 4 ? "Нужно ещё игроков: " + (4 - n) : "Начать игру", "start", "", "main", n < 4)}`
     : `<p>Режим: ${s.withRoles ? "с ролями" : "классический"}. Ждём хоста.</p>`}
